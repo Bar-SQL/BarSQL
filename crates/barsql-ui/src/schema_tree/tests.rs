@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use barsql_core::{ColumnInfo, DriverType, ObjectKind, SqlDialect};
+use barsql_core::{ColumnInfo, ConnectionConfig, DriverType, ObjectKind, SchemaFilter, SqlDialect};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, TestAppContext, VisualTestContext};
@@ -251,6 +251,63 @@ fn searching_filters_tables_by_column_and_counts_them(cx: &mut TestAppContext) {
 
     tree.update(cx, |tree, cx| tree.set_needle("nothing matches this".into(), cx));
     settle(cx, |cx| ids(&tree, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn only_a_filter_that_empties_the_tree_says_so(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    assert!(cx.update(|_, cx| tree.read(cx).has_open(cx)), "main opens as it loads");
+    let excluding = |pattern: &str| ConnectionConfig {
+        schema_filter: SchemaFilter { enabled: true, exclude: pattern.into(), ..Default::default() },
+        ..env.connection.clone()
+    };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(excluding("^MAIN$")), cx));
+    settle(cx, |cx| ids(&tree, cx).is_empty());
+    tree.update(cx, |tree, cx| tree.set_needle("orders".into(), cx));
+    cx.update(|_, cx| {
+        let tree = tree.read(cx);
+        assert!(tree.says_all_filtered(cx), "a search doesn't hide why the tree is empty");
+        assert!(!tree.has_open(cx), "a hidden schema leaves Collapse all nothing to do");
+    });
+    tree.update(cx, |tree, cx| tree.set_needle(String::new(), cx));
+
+    // A picked MySQL database shows whatever the filter says, and one the list lacks isn't the filter's doing.
+    for (picked, shown) in [("main", true), ("unlisted", false)] {
+        tree.update(cx, |tree, cx| {
+            tree.only_schema = Some(picked.into());
+            tree.rebuild(cx);
+        });
+        assert_eq!(ids(&tree, cx).contains(&"s:main".to_string()), shown, "{picked}");
+        assert!(!cx.update(|_, cx| tree.read(cx).says_all_filtered(cx)), "{picked}");
+    }
+}
+
+#[gpui_kit::test]
+fn the_filter_takes_a_hidden_schemas_load_error_and_import_with_it(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (tree, cx) = open(&env, cx);
+    connect(&tree, cx);
+    let id = env.connection.id.clone();
+    cx.update(|_, cx| crate::schema::add_failed_schema(&id, "audit", cx));
+    settle(cx, |cx| cx.update(|_, cx| tree.read(cx).error.is_some()));
+    let excluding = |pattern: &str| ConnectionConfig {
+        schema_filter: SchemaFilter { enabled: true, exclude: pattern.into(), ..Default::default() },
+        ..env.connection.clone()
+    };
+    tree.update(cx, |tree, cx| tree.set_connection(Some(excluding("^audit$")), cx));
+    cx.update(|_, cx| {
+        let tree = tree.read(cx);
+        assert_eq!(tree.error, None, "audit's failure goes with audit");
+        assert_eq!(tree.import_schema(cx).as_deref(), Some("main"));
+    });
+    tree.update(cx, |tree, cx| tree.set_connection(Some(excluding("^main$")), cx));
+    cx.update(|_, cx| {
+        let tree = tree.read(cx);
+        assert!(tree.error.is_some(), "audit shows again, and so does its failure");
+        assert_eq!(tree.import_schema(cx).as_deref(), Some("audit"));
+    });
 }
 
 #[gpui_kit::test]

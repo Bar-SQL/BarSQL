@@ -229,7 +229,9 @@
     "pickSharedFolder": "Избери папка със SQL файлове",
     "openFolder": "Отвори папката",
     "removeFromConnection": "Премахни от тази връзка",
-    "moveQueryTo": "Премести в"
+    "moveQueryTo": "Премести в",
+    "filterSchemas": "Филтриране на схемите…",
+    "schemasFiltered": "Филтърът скрива всички схеми"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -805,5 +807,14 @@
     "saveTo": "Запази в",
     "saveToFile": "Създава {{file}}",
     "deleteSharedDescription": "Изтрий {{file}} от диска? Свързаните табове остават отворени, но вече не се синхронизират."
+  },
+  "schemaFilter": {
+    "title": "Филтриране на схемите",
+    "enabled": "Използвай филтъра",
+    "include": "Включване (regex)",
+    "exclude": "Изключване (regex)",
+    "hint": "Без значение от регистъра, съвпадение навсякъде в името. „Изключване“ има предимство.",
+    "invalid": "Невалиден регулярен израз: {{error}}",
+    "spaces": "Интервалите в началото или края се броят"
   }
 }

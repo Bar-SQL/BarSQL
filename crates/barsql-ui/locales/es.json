@@ -229,7 +229,9 @@
     "pickSharedFolder": "Elige una carpeta de archivos SQL",
     "openFolder": "Abrir carpeta",
     "removeFromConnection": "Quitar de esta conexión",
-    "moveQueryTo": "Mover a"
+    "moveQueryTo": "Mover a",
+    "filterSchemas": "Filtrar esquemas…",
+    "schemasFiltered": "El filtro oculta todos los esquemas"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -815,5 +817,14 @@
     "saveTo": "Guardar en",
     "saveToFile": "Crea {{file}}",
     "deleteSharedDescription": "¿Eliminar {{file}} del disco? Las pestañas del editor vinculadas siguen abiertas, pero dejan de sincronizarse."
+  },
+  "schemaFilter": {
+    "title": "Filtrar esquemas",
+    "enabled": "Usar el filtro",
+    "include": "Incluir (regex)",
+    "exclude": "Excluir (regex)",
+    "hint": "Sin distinguir mayúsculas, coincide en cualquier parte del nombre. Excluir tiene prioridad.",
+    "invalid": "Regex no válida: {{error}}",
+    "spaces": "Los espacios al principio o al final cuentan"
   }
 }

@@ -229,7 +229,9 @@
     "pickSharedFolder": "Ordner mit SQL-Dateien auswählen",
     "openFolder": "Ordner öffnen",
     "removeFromConnection": "Aus dieser Verbindung entfernen",
-    "moveQueryTo": "Verschieben nach"
+    "moveQueryTo": "Verschieben nach",
+    "filterSchemas": "Schemas filtern…",
+    "schemasFiltered": "Der Filter blendet alle Schemas aus"
   },
   "systemViews": {
     "tableTabTitle": "{{view}}: {{name}}",
@@ -806,5 +808,14 @@
     "saveTo": "Speichern in",
     "saveToFile": "Erstellt {{file}}",
     "deleteSharedDescription": "{{file}} von der Festplatte löschen? Verknüpfte Editor-Tabs bleiben offen, sind aber nicht mehr synchronisiert."
+  },
+  "schemaFilter": {
+    "title": "Schemas filtern",
+    "enabled": "Filter verwenden",
+    "include": "Einschließen (Regex)",
+    "exclude": "Ausschließen (Regex)",
+    "hint": "Ohne Beachtung der Groß-/Kleinschreibung, Treffer irgendwo im Namen. Ausschließen hat Vorrang.",
+    "invalid": "Kein gültiger Regex: {{error}}",
+    "spaces": "Leerzeichen am Anfang oder Ende zählen mit"
   }
 }
