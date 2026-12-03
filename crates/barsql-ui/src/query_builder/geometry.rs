@@ -1,10 +1,8 @@
 use barsql_sql::design::Design;
 
-pub use crate::er_diagram::layout::{BOX_W as CARD_W, HEADER_H, MARGIN, ROW_H, Spot};
-use crate::er_diagram::layout::{GAP_Y, route};
-
-// The ER diagram's sizes, with columns of cards closer together.
-const GAP_X: f32 = 4.615;
+use crate::er_diagram::layout::{BOX_GAP as GAP_Y, LINK_GAP as GAP_X, box_height, route};
+pub use crate::er_diagram::layout::{BOX_W as CARD_W, HEADER_H, MARGIN};
+use crate::er_diagram::link::{Link, Mark};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Place {
@@ -20,28 +18,13 @@ impl Place {
 
 // A card shows a row even while its columns load.
 pub fn card_height(rows: usize) -> f32 {
-    HEADER_H + ROW_H * rows.max(1) as f32
-}
-
-pub struct Curve {
-    pub from: Spot,
-    pub to: Spot,
-    pub controls: (Spot, Spot),
-}
-
-impl Curve {
-    // The middle of the curve, where its join's label sits.
-    pub fn middle(&self) -> Spot {
-        let (a, b, c, d) = (self.from, self.controls.0, self.controls.1, self.to);
-        ((a.0 + 3. * b.0 + 3. * c.0 + d.0) / 8., (a.1 + 3. * b.1 + 3. * c.1 + d.1) / 8.)
-    }
+    box_height(rows.max(1))
 }
 
 // Rows meet a line on the column's row, or on the header for one the card doesn't list.
-pub fn curve(from: (Place, Option<usize>), to: (Place, Option<usize>)) -> Curve {
+pub fn curve(from: (Place, Option<usize>), to: (Place, Option<usize>), marks: (Mark, Mark)) -> Link {
     let ((a, a_row), (b, b_row)) = (from, to);
-    let (from, to, controls, _) = route(((a.x, a.y), a_row), ((b.x, b.y), b_row));
-    Curve { from, to, controls }
+    route(((a.x, a.y), a_row), ((b.x, b.y), b_row), marks)
 }
 
 // Left to right by how many joins a table is from the first of its group; a column stacks only as high as the
@@ -137,6 +120,7 @@ mod tests {
     use barsql_sql::design::{ColumnRef, Design};
 
     use super::*;
+    use crate::er_diagram::layout::{BODY_PAD, ROW_H};
 
     #[test]
     fn joined_tables_go_a_column_further_and_the_rest_stack() {
@@ -149,7 +133,7 @@ mod tests {
         let step = CARD_W + GAP_X;
         let places = arrange(&design, &[5., 12., 4., 3.]);
         assert_eq!(places[0], Place::new(MARGIN, MARGIN));
-        assert_eq!(places[3], Place::new(MARGIN, MARGIN + 5. + GAP_Y), "an unjoined table starts its own group");
+        assert_eq!(places[3], Place::new(MARGIN, MARGIN + (5. + GAP_Y)), "an unjoined table starts its own group");
         assert_eq!(places[1].x, MARGIN + step, "a join further");
         assert_eq!(places[2].x, MARGIN + 2. * step);
         let places = arrange(&design, &[12., 6., 4., 3.]);
@@ -172,13 +156,14 @@ mod tests {
 
     #[test]
     fn curves_leave_from_the_sides_that_face_each_other() {
+        let plain = (Mark::None, Mark::None);
         let (left, right) = (Place::new(0., 0.), Place::new(30., 10.));
-        let back = curve((right, Some(0)), (left, None));
-        assert_eq!(back.from, (30., 10. + HEADER_H + ROW_H / 2.));
+        let back = curve((right, Some(0)), (left, None), plain);
+        assert_eq!(back.from, (30., 10. + HEADER_H + BODY_PAD + ROW_H / 2.));
         assert_eq!(back.to, (CARD_W, HEADER_H / 2.));
-        let stacked = curve((left, Some(1)), (Place::new(2., 20.), Some(0)));
-        assert!(stacked.controls.0.0 > stacked.from.0 && stacked.controls.1.0 > stacked.to.0, "loops out on the right");
-        let middle = super::curve((left, None), (right, None)).middle();
+        let stacked = curve((left, Some(1)), (Place::new(2., 20.), Some(0)), plain);
+        assert!(stacked.curve[1].0 > stacked.from.0 && stacked.curve[2].0 > stacked.to.0, "loops out on the right");
+        let middle = super::curve((left, None), (right, None), plain).middle();
         assert!(middle.0 > CARD_W && middle.0 < 30.);
     }
 

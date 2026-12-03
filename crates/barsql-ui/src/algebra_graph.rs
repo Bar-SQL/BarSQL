@@ -16,24 +16,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::assets::icon_svg;
+use crate::er_diagram::layout::{BODY_PAD, BOX_GAP as GAP_X, HEADER_H, LINK_GAP as GAP_Y, MARGIN};
+use crate::er_diagram::link::{self, Link, Mark};
 use crate::er_diagram::search::Search;
 use crate::er_diagram::zoom::{self, Viewport};
-use crate::er_diagram::{FADED, TextWidths, save_svg};
+use crate::er_diagram::{FADED, TextWidths, alias_label, paint_dots, save_svg};
 use crate::form;
 use crate::fuzzy::substring_rank;
 use crate::i18n::{I18n, compact, t, t_count, t_with};
 use crate::schema;
 use crate::scrollbars::HoverScrollbar as _;
-use crate::tokens::{ICON_XS, RADIUS, STRIP, TEXT_2XS, TEXT_SM, TEXT_XS};
+use crate::tokens::{ICON_XS, RADIUS, STRIP, TEXT_2XS, TEXT_SM, TEXT_XS, TINT};
 use crate::{theme, toast};
 
 // Sizes are rems of the 13px root, like the ER diagram's.
 const NODE_W: f32 = 18.462;
-const HEADER_H: f32 = 2.154;
-const GAP_X: f32 = 2.308;
-const GAP_Y: f32 = 2.846;
-const MARGIN: f32 = 1.538;
-const BODY_PAD: f32 = 0.385;
 // What a body has room for across: the node less its padding.
 const INNER_W: f32 = NODE_W - 1.231;
 const PILL_H: f32 = 1.462;
@@ -79,9 +76,9 @@ struct Flat {
 }
 
 fn shallow(node: &AlgebraNode) -> AlgebraNode {
-    let AlgebraNode { symbol, detail, items, span, table, rows, .. } = node;
+    let AlgebraNode { symbol, detail, items, span, table, rows, alias, .. } = node;
     let (detail, items, span, table) = (detail.clone(), items.clone(), span.clone(), table.clone());
-    AlgebraNode { symbol, detail, children: vec![], items, span, table, rows: *rows }
+    AlgebraNode { symbol, detail, children: vec![], items, span, table, rows: *rows, alias: alias.clone() }
 }
 
 // A join's kind, if it says one, and its condition.
@@ -302,50 +299,35 @@ fn body_element(body: &Body, ix: usize, theme: &Theme) -> Option<AnyElement> {
     Some(element.into_any_element())
 }
 
-// A child-to-parent curve in rems, and its arrowhead's back corners.
-struct EdgePath {
-    points: [(f32, f32); 4],
-    head: [(f32, f32); 2],
-}
-
 impl Layout {
-    fn edge_path(&self, parent: usize, child: usize) -> EdgePath {
+    // From an operator's top up to the bottom of the one that reads it, with an arrowhead there.
+    fn edge_path(&self, parent: usize, child: usize) -> Link {
         let (from, to) = (self.boxes[child], self.boxes[parent]);
         let (x1, y1, x2, y2) = (from.0 + NODE_W / 2., from.1, to.0 + NODE_W / 2., to.1 + to.2);
-        let reach = (y1 - y2) / 2.;
-        EdgePath {
-            points: [(x1, y1), (x1, y1 - reach), (x2, y2 + reach), (x2, y2)],
-            head: [(x2 - 0.346, y2 + 0.692), (x2 + 0.346, y2 + 0.692)],
-        }
+        let ends = (((x1, y1), (0., -1.)), ((x2, y2), (0., 1.)));
+        Link::new(ends.0, ends.1, (Mark::None, Mark::Arrow), link::reach)
     }
 }
 
-// A line from each operator up to the one that reads it, with an arrowhead where it arrives.
-fn paint_edges(layout: &Layout, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
-    let rem = window.rem_size();
-    let at = |(x, y): (f32, f32)| point(bounds.left() + rem * x, bounds.top() + rem * y);
+// `lit` draws just the lines at that operator, lit.
+fn paint_edges(layout: &Layout, lit: Option<usize>, color: Hsla, bounds: Bounds<Pixels>, window: &mut Window) {
     for &(parent, child) in &layout.edges {
-        let EdgePath { points: [start, c1, c2, end], head } = layout.edge_path(parent, child);
-        let mut path = PathBuilder::stroke(px(1.5));
-        path.move_to(at(start));
-        path.cubic_bezier_to(at(end), at(c1), at(c2));
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-        let mut arrow = PathBuilder::fill();
-        arrow.move_to(at(end));
-        head.into_iter().for_each(|corner| arrow.line_to(at(corner)));
-        arrow.close();
-        if let Ok(arrow) = arrow.build() {
-            window.paint_path(arrow, color);
+        if lit.is_none_or(|ix| ix == parent || ix == child) {
+            link::paint(&layout.edge_path(parent, child), color, lit.is_some(), bounds, window);
         }
     }
 }
 
-// What a node's header says: an operator's name in the locale, or the table as written.
+// A table as written, less the alias after it.
+fn leaf_name(node: &AlgebraNode) -> &str {
+    let name = node.alias.as_deref().and_then(|alias| node.detail.strip_suffix(alias));
+    name.map_or(node.detail.as_str(), str::trim_end)
+}
+
+// What a node's header says: an operator's name in the locale, or the table.
 fn title(node: &AlgebraNode, cx: &App) -> String {
     match node.symbol.is_empty() {
-        true => node.detail.clone(),
+        true => leaf_name(node).to_string(),
         false => t(cx, &format!("algebra.ops.{}", op(node.symbol))).to_string(),
     }
 }
@@ -449,6 +431,7 @@ fn table_columns(cx: &App, connection_id: &str, table: &TableRef) -> Option<Vec<
 struct Preview {
     symbol: &'static str,
     title: SharedString,
+    alias: Option<String>,
     detail: String,
     tone: Hsla,
     dialect: Option<SqlDialect>,
@@ -470,6 +453,7 @@ impl Preview {
         Self {
             symbol: node.symbol,
             title,
+            alias: node.alias.clone(),
             detail: if says_more { node.detail.clone() } else { String::new() },
             tone,
             dialect: connection.driver.dialect(),
@@ -544,7 +528,8 @@ impl RenderOnce for Preview {
                         true => div().child(Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground)),
                         false => div().font_semibold().text_color(self.tone).child(self.symbol),
                     })
-                    .child(div().flex_1().min_w_0().truncate().font_semibold().child(self.title)),
+                    .child(div().min_w_0().truncate().font_semibold().child(self.title))
+                    .children(self.alias.map(|alias| alias_label(alias, cx))),
             )
             .when(!self.detail.is_empty(), |el| {
                 el.child(
@@ -717,6 +702,17 @@ impl AlgebraGraph {
         self.selected
     }
 
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fitted(&self) -> bool {
+        self.viewport.fitted()
+    }
+
+    // The first join, which its box registers as `("ra-node", ix)`.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn join_index(&self) -> Option<usize> {
+        self.layout.flat.iter().position(|flat| flat.node.symbol == "⋈")
+    }
+
     // The preview waits for the pointer to rest on an operator, and leaves with it.
     fn hover(&mut self, ix: usize, hovered: bool, cx: &mut Context<Self>) {
         if hovered {
@@ -820,7 +816,7 @@ impl AlgebraGraph {
             border: theme.border,
             text: theme.foreground,
             muted: theme.muted_foreground,
-            edge: theme.muted_foreground.opacity(0.6),
+            edge: link::color(theme, 0.6),
             tones,
             table_icon: &table_icon,
             mono: &theme.mono_font_family,
@@ -864,8 +860,8 @@ impl AlgebraGraph {
             .map(|el| if has_body { el.h(rems(HEADER_H)).flex_none() } else { el.flex_1().min_h_0() })
             .px(rems(0.615))
             .gap(rems(0.462))
-            .bg(if picked { tone.opacity(0.14) } else { theme.secondary })
-            .when(has_body, |el| el.border_b_1().border_color(if picked { tone.opacity(0.4) } else { theme.border }))
+            .bg(if picked { tone.opacity(TINT) } else { theme.secondary })
+            .when(has_body, |el| el.border_b_1().border_color(theme.border))
             .child(match table {
                 true => div().child(Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground)),
                 false => div().flex_none().min_w(ICON_XS).font_semibold().text_color(tone).child(node.symbol),
@@ -873,12 +869,15 @@ impl AlgebraGraph {
             .child(
                 div()
                     .debug_selector(move || format!("ra-title-{ix}"))
-                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .font_semibold()
                     .child(title.clone()),
             )
+            .children(
+                node.alias.clone().map(|alias| alias_label(alias, cx).debug_selector(move || format!("ra-alias-{ix}"))),
+            )
+            .child(div().flex_1())
             .children(
                 rows.map(|rows| div().flex_none().text_size(TEXT_XS).text_color(theme.muted_foreground).child(rows)),
             )
@@ -907,7 +906,7 @@ impl AlgebraGraph {
             .rounded(RADIUS)
             .border_1()
             .border_color(border)
-            .bg(theme.background)
+            .bg(theme::opaque(theme.background))
             .when(faded, |el| el.opacity(FADED))
             .text_size(TEXT_SM)
             .cursor_pointer()
@@ -920,6 +919,7 @@ impl AlgebraGraph {
                     this.select(Some(ix), cx);
                 }
             }))
+            .test_support()
             .into_any_element()
     }
 }
@@ -930,24 +930,32 @@ impl Render for AlgebraGraph {
         self.viewport.fit_once(window);
         let layout = self.layout.clone();
         let base = palette(cx);
-        let edge = theme.muted_foreground.opacity(0.6);
+        // A picked operator's lines light up in its colour, over the rest faded.
+        let picked = self.selected.map(|ix| (ix, tone(layout.flat[ix].node.symbol, base)));
+        let edge = link::color(&theme, if picked.is_some() { 0.15 } else { 0.6 });
         let nodes: Vec<AnyElement> = (0..layout.flat.len())
             .map(|ix| {
                 let tone = tone(layout.flat[ix].node.symbol, base);
                 self.node(ix, tone, cx)
             })
             .collect();
+        let (all, lit) = (layout.clone(), layout.clone());
         let content = div()
             .relative()
             .flex_none()
             .w(rems(layout.width))
             .h(rems(layout.height))
             .child(
-                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&layout, edge, bounds, window))
+                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&all, None, edge, bounds, window))
                     .absolute()
                     .inset_0(),
             )
-            .children(nodes);
+            .children(nodes)
+            .children(picked.map(|(ix, tone)| {
+                canvas(|_, _, _| {}, move |bounds, _, window, _| paint_edges(&lit, Some(ix), tone, bounds, window))
+                    .absolute()
+                    .inset_0()
+            }));
         let area = zoom::area("ra-graph", &self.viewport, Self::viewport, cx)
             .on_click(cx.listener(|this, _, _, cx| {
                 if !this.viewport.panned && this.selected.is_some() {
@@ -955,11 +963,17 @@ impl Render for AlgebraGraph {
                 }
             }))
             .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
+        let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
+        let dots =
+            canvas(|_, _, _| {}, move |bounds, _, window, _| paint_dots(bounds, scroll.offset(), zoomed, dot, window))
+                .absolute()
+                .inset_0();
         v_flex().size_full().track_focus(&self.focus).bg(theme.background).child(self.toolbar(window, cx)).child(
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .child(dots)
                 .child(area)
                 .child(zoom::wheel_zoom(Self::viewport, cx))
                 .children(self.preview_card(window, cx))
@@ -1041,6 +1055,8 @@ mod tests {
         assert!((above - below).abs() < px(0.5), "{above:?} above the pill, {below:?} below it");
         let (leaf, title) = (bounds("ra-node-3"), bounds("ra-title-3"));
         assert!((leaf.center().y - title.center().y).abs() < px(0.5), "{title:?} in {leaf:?}");
+        let alias = bounds("ra-alias-3");
+        assert!(alias.left() > title.right() && (alias.center().y - title.center().y).abs() < px(0.5), "{alias:?}");
         let (join_line, condition) = (bounds("ra-code-2-0"), bounds("ra-code-1-0"));
         assert_eq!(join_line.size.height, condition.size.height, "a join's line keeps its full height");
     }

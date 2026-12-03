@@ -21,7 +21,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub(crate) use self::geometry::Place;
-use self::geometry::{CARD_W, Curve, HEADER_H, ROW_H, arrange, beside, card_height, curve, extent};
+use self::geometry::{CARD_W, HEADER_H, MARGIN, arrange, beside, card_height, curve, extent};
+use crate::er_diagram::link::{self, Link, Mark};
 use crate::er_diagram::zoom::{self, Viewport};
 use crate::form::{self, ToolButton as _};
 use crate::i18n::{t, t_with};
@@ -81,9 +82,9 @@ fn on_edit(
     }
 }
 
-// A card's row: a column, or a note in place of them.
+// A card's row: a column, or a note in place of them; rows share the card's height.
 fn card_row() -> Div {
-    h_flex().h(rems(ROW_H)).flex_none().px(rems(0.615)).gap(rems(0.462))
+    h_flex().flex_1().min_h_0().px(rems(0.615)).gap(rems(0.462))
 }
 
 pub enum BuilderEvent {
@@ -101,8 +102,13 @@ struct Moving {
     place: Place,
 }
 
-// Fitting stops here, so names stay readable; the rest scrolls.
-const FIT_MIN: f32 = 0.7;
+// A line of the join on `table`, between the cards at `ends`.
+struct JoinLine {
+    table: usize,
+    ends: (usize, usize),
+    link: Link,
+}
+
 // Whether the panel beside the canvas shows, for every builder.
 const PANEL_KEY: &str = "barsql-builder-panel";
 
@@ -169,6 +175,10 @@ pub struct QueryBuilder {
     fitted: Option<(f32, Size<Pixels>)>,
     // Laid out by Arrange and not moved since, so laid out again as cards grow.
     auto: bool,
+    // Centred, as the diagrams are, until a card is dragged or dropped; a kept layout starts where it was.
+    centred: bool,
+    // Its joins light up, as a focused ER table's keys do.
+    hovered: Option<usize>,
     moving: Option<Moving>,
     // The column dragged to another, and the pointer.
     linking: Option<(ColumnRef, Point<Pixels>)>,
@@ -192,6 +202,7 @@ impl QueryBuilder {
     pub(crate) fn new(connection: ConnectionConfig, places: Vec<(String, Place)>, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![cx.observe_global::<schema::Schemas>(|this, cx| this.schema_changed(cx))];
         schema::ensure_loaded(&connection.id, connection.driver.clone(), cx);
+        let centred = places.is_empty();
         Self {
             connection,
             focus: cx.focus_handle(),
@@ -206,6 +217,8 @@ impl QueryBuilder {
             viewport: Viewport::new(1., 1.),
             fitted: None,
             auto: false,
+            centred,
+            hovered: None,
             moving: None,
             linking: None,
             expanded: HashSet::new(),
@@ -313,6 +326,7 @@ impl QueryBuilder {
         self.auto = kept.iter().all(Option::is_none) || (self.auto && unchanged);
         if self.auto {
             self.places = arrange(&self.design, &self.heights(cx));
+            self.centred = true;
             return;
         }
         let mut placed: Vec<Place> = kept.iter().flatten().copied().collect();
@@ -326,6 +340,35 @@ impl QueryBuilder {
                 })
             })
             .collect();
+        if self.centred {
+            self.centre();
+        }
+    }
+
+    // Moves the cards together so they start at the margin, for the canvas to centre them.
+    fn centre(&mut self) {
+        let left = self.places.iter().map(|place| place.x).fold(f32::INFINITY, f32::min);
+        let top = self.places.iter().map(|place| place.y).fold(f32::INFINITY, f32::min);
+        if left.is_finite() {
+            for place in &mut self.places {
+                *place = Place::new(place.x - left + MARGIN, place.y - top + MARGIN);
+            }
+        }
+        self.centred = true;
+    }
+
+    // Stops centring, moving the cards to where they're drawn; returns the shift in rems.
+    fn pin(&mut self, rem: Pixels) -> Place {
+        if !self.centred {
+            return Place::default();
+        }
+        self.centred = false;
+        let (scale, margin) = (rem * self.viewport.zoom, self.viewport.margin(rem, self.viewport.zoom));
+        let shift = Place::new((margin.x - zoom::PAD) / scale, (margin.y - zoom::PAD) / scale);
+        for place in &mut self.places {
+            *place = Place::new(place.x + shift.x, place.y + shift.y);
+        }
+        shift
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Design)) {
@@ -429,6 +472,19 @@ impl QueryBuilder {
     fn columns(&self, ix: usize, cx: &App) -> Option<schema::Columns> {
         let (schema, name) = self.found.get(ix)?.as_ref()?;
         schema::get(cx, &self.connection.id)?.columns(schema, name).cloned()
+    }
+
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn fitted(&self) -> bool {
+        self.fitted.is_some()
+    }
+
+    // The id a card's row for this column registers its name under, `("qb-column-name", id)`.
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn column_id(&self, table: &str, column: &str, cx: &App) -> Option<usize> {
+        let ix = self.design.tables.iter().position(|t| t.name == table)?;
+        let row = self.columns(ix, cx)?.iter().position(|c| c.name == column)?;
+        Some(ix * 10_000 + row)
     }
 
     fn cards(&self, cx: &App) -> Cards {
@@ -560,6 +616,7 @@ impl QueryBuilder {
             let place = self.places.remove(ix);
             self.remembered.insert(self.design.tables[ix].key().to_lowercase(), place);
         }
+        self.hovered = None;
         if ix < self.found.len() {
             self.found.remove(ix);
         }
@@ -570,6 +627,7 @@ impl QueryBuilder {
     fn arrange(&mut self, cx: &mut Context<Self>) {
         self.auto = true;
         self.places = arrange(&self.design, &self.heights(cx));
+        self.centred = true;
         self.viewport.scroll.set_offset(point(px(0.), px(0.)));
         cx.emit(BuilderEvent::Moved);
         cx.notify();
@@ -579,10 +637,13 @@ impl QueryBuilder {
         &mut this.viewport
     }
 
-    fn fit(&mut self, rem: Pixels, cx: &App) {
+    fn fit(&mut self, rem: Pixels, cx: &mut Context<Self>) {
+        if !self.centred {
+            self.centre();
+            cx.emit(BuilderEvent::Moved);
+        }
         let (width, height) = extent(&self.places, &self.heights(cx));
-        let view = self.viewport.scroll.bounds().size;
-        self.viewport.zoom = zoom::fit(size(rem * width, rem * height), view);
+        self.viewport.zoom = zoom::fit(size(rem * width, rem * height), self.viewport.room());
         self.viewport.scroll.set_offset(point(px(0.), px(0.)));
     }
 
@@ -590,7 +651,7 @@ impl QueryBuilder {
     fn on_canvas(&self, at: Point<Pixels>, rem: Pixels) -> Place {
         let origin = self.viewport.in_window((0., 0.), rem);
         let scale = rem * self.viewport.zoom;
-        Place::new(((at.x - origin.x) / scale).max(0.), ((at.y - origin.y) / scale).max(0.))
+        Place::new((at.x - origin.x) / scale, (at.y - origin.y) / scale)
     }
 
     // From this database, or where databases are schemas, from another on the same server.
@@ -602,12 +663,18 @@ impl QueryBuilder {
             return;
         }
         let at = self.on_canvas(window.mouse_position(), window.rem_size());
-        let place = Place::new((at.x - CARD_W / 2.).max(0.), (at.y - HEADER_H / 2.).max(0.));
-        self.add_table(&drag.schema, &drag.table, Some(place), cx);
+        let shift = self.pin(window.rem_size());
+        let (x, y) = (at.x + shift.x - CARD_W / 2., at.y + shift.y - HEADER_H / 2.);
+        self.add_table(&drag.schema, &drag.table, Some(Place::new(x.max(0.), y.max(0.))), cx);
     }
 
     fn drag_card(&mut self, at: Point<Pixels>, rem: Pixels, cx: &mut Context<Self>) {
-        let Some(moving) = &self.moving else { return };
+        if self.moving.is_none() {
+            return;
+        }
+        let shift = self.pin(rem);
+        let Some(moving) = &mut self.moving else { return };
+        moving.place = Place::new(moving.place.x + shift.x, moving.place.y + shift.y);
         let scale = rem * self.viewport.zoom;
         let (dx, dy) = ((at.x - moving.from.x) / scale, (at.y - moving.from.y) / scale);
         let place = Place::new((moving.place.x + dx).max(0.), (moving.place.y + dy).max(0.));
@@ -737,29 +804,50 @@ impl QueryBuilder {
         )
     }
 
-    // Each join's lines: column to column, or header to header for a condition with no pair.
-    fn curves(&self, cards: &Cards) -> Vec<(usize, Curve)> {
+    // Each join's lines: column to column, ended as the ER diagram ends keys, or header to header for a condition with
+    // no pair.
+    fn curves(&self, cards: &Cards) -> Vec<JoinLine> {
         let mut out = vec![];
+        let mark = |column: &ColumnRef, other: usize| self.mark_of(column, other, cards);
         for (ix, table) in self.design.tables.iter().enumerate() {
             let Some(join) = &table.join else { continue };
             let end = |column: &ColumnRef| Some((*self.places.get(column.table)?, row_of(column, cards)));
             for pair in &join.on {
-                if let (Some(a), Some(b)) = (end(&pair.left), end(&pair.right)) {
-                    out.push((ix, curve(a, b)));
+                let (left, right) = (&pair.left, &pair.right);
+                if let (Some(a), Some(b)) = (end(left), end(right)) {
+                    let link = curve(a, b, (mark(left, right.table), mark(right, left.table)));
+                    out.push(JoinLine { table: ix, ends: (left.table, right.table), link });
                 }
             }
             let before = ix.checked_sub(1).and_then(|prev| self.places.get(prev).copied());
             if let (Some(prev), Some(&place)) = (before, self.places.get(ix)) {
                 for column in &join.using {
-                    let row = |table: usize| row_of(&ColumnRef::new(table, column), cards);
-                    out.push((ix, curve((place, row(ix)), (prev, row(ix - 1)))));
+                    let (here, there) = (ColumnRef::new(ix, column), ColumnRef::new(ix - 1, column));
+                    let marks = (mark(&here, ix - 1), mark(&there, ix));
+                    let link = curve((place, row_of(&here, cards)), (prev, row_of(&there, cards)), marks);
+                    out.push(JoinLine { table: ix, ends: (ix, ix - 1), link });
                 }
                 if join.on.is_empty() && join.using.is_empty() {
-                    out.push((ix, curve((place, None), (prev, None))));
+                    let link = curve((place, None), (prev, None), (Mark::None, Mark::None));
+                    out.push(JoinLine { table: ix, ends: (ix, ix - 1), link });
                 }
             }
         }
         out
+    }
+
+    // A bar for a primary key, a crow's foot for a foreign key to the other end's table.
+    fn mark_of(&self, column: &ColumnRef, other: usize, cards: &Cards) -> Mark {
+        let Some((columns, _)) = cards.get(column.table).and_then(Option::as_ref) else { return Mark::None };
+        let Some(info) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&column.column)) else {
+            return Mark::None;
+        };
+        let other = self.design.tables.get(other).map_or("", |table| table.name.as_str());
+        match (info.is_primary, info.is_foreign && info.foreign_table.eq_ignore_ascii_case(other)) {
+            (true, _) => Mark::One,
+            (false, true) => Mark::Many,
+            (false, false) => Mark::None,
+        }
     }
 
     fn card(&self, ix: usize, cards: &Cards, cx: &mut Context<Self>) -> AnyElement {
@@ -799,15 +887,7 @@ impl QueryBuilder {
         };
         let height = card_height(card.map_or(1, |(_, listed)| listed.lines()));
         let target = self.linking.as_ref().is_some_and(|(from, _)| from.table != ix);
-        let alias = table.alias.clone().map(|alias| {
-            div()
-                .flex_none()
-                .max_w(rems(4.615))
-                .truncate()
-                .text_size(TEXT_XS)
-                .text_color(theme.muted_foreground)
-                .child(alias)
-        });
+        let alias = table.alias.clone().map(|alias| er_diagram::alias_label(alias, cx));
         let header = h_flex()
             .id(("qb-header", ix))
             .debug_selector(move || format!("qb-header-{ix}"))
@@ -820,13 +900,12 @@ impl QueryBuilder {
             .border_color(theme.border)
             .cursor_grab()
             .child(Icon::new(Lucide::Table2).size(ICON_XS).text_color(theme.muted_foreground))
-            .child(div().flex_1().min_w_0().truncate().font_semibold().child(table.name.clone()))
+            .child(div().min_w_0().truncate().font_semibold().child(table.name.clone()))
             .children(alias)
+            .child(div().flex_1())
             .child(
-                Button::new(("qb-remove", ix))
+                er_diagram::header_button(("qb-remove", ix), Icon::new(Lucide::X))
                     .debug_selector(move || format!("qb-remove-{ix}"))
-                    .ghost()
-                    .tool_icon(Icon::new(Lucide::X), ICON_XS)
                     .tooltip(t(cx, "queryBuilder.removeTable"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -858,8 +937,16 @@ impl QueryBuilder {
             .border_color(if target { theme.primary.opacity(0.5) } else { theme.border })
             .bg(theme::opaque(theme.background))
             .text_size(TEXT_SM)
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                match (*hovered, this.hovered == Some(ix)) {
+                    (true, _) => this.hovered = Some(ix),
+                    (false, true) => this.hovered = None,
+                    (false, false) => return,
+                }
+                cx.notify();
+            }))
             .child(header)
-            .children(rows)
+            .child(er_diagram::box_body(rows))
             .into_any_element()
     }
 
@@ -940,7 +1027,16 @@ impl QueryBuilder {
             .hover(move |style| style.bg(hover))
             .drag_over::<LinkDrag>(|style, _, _, cx| style.bg(cx.theme().primary.opacity(0.2)))
             .child(mark)
-            .child(div().flex_1().min_w_0().truncate().child(column.name.clone()))
+            // Registered here, as the row's context menu takes no test support.
+            .child(
+                div()
+                    .id(("qb-column-name", ix * 10_000 + row))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(column.name.clone())
+                    .test_support(),
+            )
             .children(badge)
             .children(arrow)
             .when(filtered, |el| el.child(Icon::new(Lucide::Funnel).size(ICON_XS).text_color(theme.primary)))
@@ -1064,7 +1160,8 @@ impl QueryBuilder {
         if refit && !self.places.is_empty() {
             match view.width > px(0.) && view.height > px(0.) {
                 true => {
-                    self.viewport.zoom = zoom::fit(size(rem * width, rem * height), view).clamp(FIT_MIN, 1.);
+                    let room = self.viewport.room();
+                    self.viewport.zoom = zoom::fit(size(rem * width, rem * height), room).clamp(zoom::READABLE, 1.);
                     if self.fitted.is_none() {
                         self.viewport.scroll.set_offset(point(px(0.), px(0.)));
                     }
@@ -1079,9 +1176,12 @@ impl QueryBuilder {
                 false => {}
             }
         }
-        // Never smaller than the view, so the cards stay put as it grows.
-        let scale = rem * self.viewport.zoom;
-        let (width, height) = (width.max(view.width / scale), height.max(view.height / scale));
+        // Never smaller than the view once cards are moved, so they stay put as it grows.
+        let (scale, room) = (rem * self.viewport.zoom, self.viewport.room());
+        let (width, height) = match self.centred {
+            true => (width, height),
+            false => (width.max(room.width / scale), height.max(room.height / scale)),
+        };
         self.viewport.resize(width, height, false);
         if !cx.has_active_drag() {
             self.linking = None;
@@ -1090,14 +1190,19 @@ impl QueryBuilder {
         let mut labelled = HashSet::new();
         let labels: Vec<AnyElement> = curves
             .iter()
-            .filter(|(table, _)| labelled.insert(*table))
-            .filter_map(|(table, curve)| self.join_label(*table, curve.middle(), cx))
+            .filter(|line| labelled.insert(line.table))
+            .filter_map(|line| self.join_label(line.table, line.link.middle(), cx))
             .collect();
         let pending = self.linking.as_ref().and_then(|(from, at)| {
             let place = *self.places.get(from.table)?;
-            Some((curve((place, row_of(from, cards)), (place, None)).from, self.on_canvas(*at, rem)))
+            let plain = (Mark::None, Mark::None);
+            Some((curve((place, row_of(from, cards)), (place, None), plain).from, self.on_canvas(*at, rem)))
         });
-        let (edge, accent) = (theme.muted_foreground.opacity(0.6), theme.primary);
+        let edge = link::color(&theme, if self.hovered.is_some() { 0.15 } else { 0.6 });
+        let accent = theme.primary;
+        let at_hovered = |line: &&JoinLine| self.hovered.is_some_and(|card| line.ends.0 == card || line.ends.1 == card);
+        let lit: Vec<Link> = curves.iter().filter(at_hovered).map(|line| line.link).collect();
+        let lines: Vec<Link> = curves.into_iter().map(|line| line.link).collect();
         let boxes: Vec<AnyElement> = (0..self.design.tables.len()).map(|ix| self.card(ix, cards, cx)).collect();
         let content = div()
             .relative()
@@ -1107,12 +1212,22 @@ impl QueryBuilder {
             .child(
                 canvas(
                     |_, _, _| {},
-                    move |bounds, _, window, _| paint_curves(&curves, pending, edge, accent, bounds, window),
+                    move |bounds, _, window, _| paint_curves(&lines, pending, edge, accent, bounds, window),
                 )
                 .absolute()
                 .inset_0(),
             )
             .children(boxes)
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        lit.iter().for_each(|line| link::paint(line, accent, true, bounds, window))
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .children(labels);
         let area = zoom::area("qb-canvas", &self.viewport, Self::viewport, cx)
             .debug_selector(|| "qb-canvas".into())
@@ -1125,7 +1240,7 @@ impl QueryBuilder {
                 this.linking = Some((event.drag(cx).0.clone(), event.event.position));
                 cx.notify();
             }))
-            .child(zoom::zoomed(self.viewport.zoom, content));
+            .child(zoom::stage(zoom::zoomed(self.viewport.zoom, content)));
         let (scroll, zoomed, dot) = (self.viewport.scroll.clone(), self.viewport.zoom, theme.border);
         let dots = canvas(
             |_, _, _| {},
@@ -1191,7 +1306,7 @@ fn aggregate_column(design: &mut Design, target: &ColumnRef, func: Option<Aggreg
 
 // The joins' lines, and one from a dragged column to the pointer.
 fn paint_curves(
-    curves: &[(usize, Curve)],
+    lines: &[Link],
     pending: Option<((f32, f32), Place)>,
     color: Hsla,
     accent: Hsla,
@@ -1200,13 +1315,8 @@ fn paint_curves(
 ) {
     let rem = window.rem_size();
     let at = |(x, y): (f32, f32)| point(bounds.left() + rem * x, bounds.top() + rem * y);
-    for (_, curve) in curves {
-        let mut line = PathBuilder::stroke(px(1.5));
-        line.move_to(at(curve.from));
-        line.cubic_bezier_to(at(curve.to), at(curve.controls.0), at(curve.controls.1));
-        if let Ok(line) = line.build() {
-            window.paint_path(line, color);
-        }
+    for line in lines {
+        link::paint(line, color, false, bounds, window);
     }
     if let Some((from, to)) = pending {
         let mut line = PathBuilder::stroke(px(2.));

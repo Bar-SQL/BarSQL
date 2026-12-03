@@ -4,9 +4,12 @@ use std::rc::Rc;
 use barsql_app::{BuilderRef, EditorTab};
 use barsql_sql::design::{Condition, ImportError, Item};
 use gpui_kit::component::RopeExt;
-use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::{Entity, Focusable as _, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 
 use super::{Place, QueryBuilder};
+use crate::er_diagram::layout::BODY_PAD;
+use crate::er_diagram::link::Mark;
 use crate::query_tab::{QueryTab, QueryTabEvent, new_tab_id};
 use crate::results::ResultStatus;
 use crate::schema;
@@ -299,6 +302,129 @@ fn overlap(places: &[Place], heights: &[f32]) -> bool {
         p.x + super::CARD_W <= q.x || q.x + super::CARD_W <= p.x || p.y + heights[a] <= q.y || q.y + heights[b] <= p.y
     };
     (0..places.len()).any(|a| (a + 1..places.len()).any(|b| !apart(a, b)))
+}
+
+// A row's height alone rounds to whole pixels, an error that would build up down a long card.
+#[gpui_kit::test]
+fn an_unfolded_cards_last_row_ends_at_its_bottom_at_any_zoom(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let columns: Vec<String> = (0..40).map(|c| format!("c{c} INTEGER")).collect();
+    seed(&env, &format!("CREATE TABLE wide ({})", columns.join(", ")));
+    let (_, builder, cx) = open(&env, cx, "SELECT * FROM wide");
+    columns_of(&builder, 1, cx);
+    cx.update(|_, cx| builder.update(cx, |builder, cx| builder.toggle_rows(0, cx)));
+    for zoom in [0.75, 0.9, 1.1] {
+        cx.update(|window, cx| {
+            builder.update(cx, |builder, cx| {
+                builder.viewport.zoom_to(zoom, None, window.rem_size());
+                cx.notify();
+            })
+        });
+        draw(cx);
+        let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+        let last = cx.debug_bounds("qb-more-0").expect("Show fewer is drawn");
+        let pad = cx.update(|window, _| window.rem_size()) * (zoom * BODY_PAD);
+        let gap = card.bottom() - px(1.) - pad - last.bottom();
+        assert!(gap.abs() <= px(1.), "at {zoom} the last row ends {gap:?} off its padding above the card's bottom");
+    }
+}
+
+// The bars lie over the canvas's right and bottom edges while the pointer is on it.
+#[gpui_kit::test]
+fn a_card_at_the_canvas_end_stays_clear_of_the_bars(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "");
+    let far = Place::new(150., 80.);
+    cx.update(|_, cx| builder.update(cx, |builder, cx| builder.add_table("main", "things", Some(far), cx)));
+    columns_of(&builder, 1, cx);
+    cx.update(|window, cx| {
+        builder.update(cx, |builder, cx| {
+            builder.viewport.zoom_to(0.5, None, window.rem_size());
+            builder.viewport.scroll.set_offset(point(px(-100_000.), px(-100_000.)));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    let bar = Scrollbar::width();
+    assert!(canvas.right() - card.right() >= bar, "{card:?} is under the bar of {canvas:?}");
+    assert!(canvas.bottom() - card.bottom() >= bar, "{card:?} is under the bar of {canvas:?}");
+}
+
+// The header's X ends where the rows' types do.
+#[gpui_kit::test]
+fn the_remove_button_ends_in_line_with_the_rows(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "SELECT name FROM things");
+    columns_of(&builder, 1, cx);
+    draw(cx);
+    let zoomed = cx.update(|window, cx| window.rem_size() * builder.read(cx).viewport.zoom);
+    let button = cx.debug_bounds("qb-remove-0").expect("the X is drawn");
+    let row = cx.debug_bounds("qb-column-0-1").expect("name's row is drawn");
+    let icon_end = button.right() - zoomed * ((crate::form::TOOL_REM - crate::tokens::ICON_XS.0) / 2.);
+    let text_end = row.right() - zoomed * 0.615;
+    assert!((icon_end - text_end).abs() < px(0.5), "the X ends at {icon_end:?}, the rows at {text_end:?}");
+}
+
+// A join on keys ends as the ER diagram's lines do; one on other columns stays plain.
+#[gpui_kit::test]
+fn a_join_on_keys_ends_like_the_er_diagrams_lines(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, "CREATE TABLE tags (id INTEGER PRIMARY KEY, label TEXT)");
+    seed(&env, "CREATE TABLE notes (id INTEGER PRIMARY KEY, tag INTEGER REFERENCES tags(id), body TEXT)");
+    let sql = "SELECT * FROM notes n JOIN tags t ON t.id = n.tag JOIN things ON things.name = n.body";
+    let (_, builder, cx) = open(&env, cx, sql);
+    columns_of(&builder, 3, cx);
+    let marks = cx.update(|_, cx| {
+        let builder = builder.read(cx);
+        builder.curves(&builder.cards(cx)).iter().map(|line| line.link.marks).collect::<Vec<_>>()
+    });
+    assert_eq!(marks, [(Mark::One, Mark::Many), (Mark::None, Mark::None)]);
+}
+
+// The card under the pointer lights its joins, wherever on it the pointer is.
+#[gpui_kit::test]
+fn the_card_under_the_pointer_lights_its_joins(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    seed(&env, "CREATE TABLE tags (id INTEGER PRIMARY KEY, thing INTEGER)");
+    let (_, builder, cx) = open(&env, cx, "SELECT * FROM things CROSS JOIN tags");
+    columns_of(&builder, 2, cx);
+    draw(cx);
+    for over in ["qb-header-1", "qb-remove-1", "qb-more-1"] {
+        let at = cx.debug_bounds(over).unwrap_or_else(|| panic!("{over} is drawn")).center();
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        draw(cx);
+        assert_eq!(cx.update(|_, cx| builder.read(cx).hovered), Some(1), "over {over}");
+    }
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    cx.simulate_mouse_move(canvas.bottom_left() + point(px(4.), px(-4.)), None, Modifiers::default());
+    draw(cx);
+    assert_eq!(cx.update(|_, cx| builder.read(cx).hovered), None, "off the cards");
+}
+
+// Laid out cards sit in the middle of the canvas, and a dragged one moves from where it's drawn.
+#[gpui_kit::test]
+fn cards_are_centred_until_one_is_dragged(cx: &mut TestAppContext) {
+    let env = Env::new(cx);
+    let (_, builder, cx) = open(&env, cx, "SELECT name FROM things");
+    columns_of(&builder, 1, cx);
+    draw(cx);
+    let canvas = cx.debug_bounds("qb-canvas").expect("the canvas is drawn");
+    let card = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    let (left, right) = (card.left() - canvas.left(), canvas.right() - card.right());
+    let (above, below) = (card.top() - canvas.top(), canvas.bottom() - card.bottom());
+    assert!((left - right).abs() < px(2.) && (above - below).abs() < px(2.), "{card:?} in {canvas:?}");
+    let start = cx.debug_bounds("qb-header-0").expect("its header is drawn").center();
+    let end = start + point(px(40.), px(20.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(start + point(px(10.), px(0.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    draw(cx);
+    let moved = cx.debug_bounds("qb-card-0").expect("the card is drawn");
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    let shift = moved.origin - card.origin;
+    assert!((shift.x - px(40.)).abs() < px(1.) && (shift.y - px(20.)).abs() < px(1.), "moved by {shift:?}");
 }
 
 #[gpui_kit::test]
